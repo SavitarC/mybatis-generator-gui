@@ -13,6 +13,7 @@
         <java.version>1.8</java.version>
         <mybatis.version>3.5.19</mybatis.version>
         <sqlite.jdbc.version>3.42.0.0</sqlite.jdbc.version>
+        <native.icon>${project.basedir}/src/main/resources/icons/mybatis-logo.png</native.icon>
     </properties>
 
     <dependencies>
@@ -98,6 +99,31 @@
         -->
     </dependencies>
 
+    <profiles>
+        <profile>
+            <id>native-windows</id>
+            <activation>
+                <os>
+                    <family>Windows</family>
+                </os>
+            </activation>
+            <properties>
+                <native.icon>${project.basedir}/package/windows/mybatis-generator-gui.ico</native.icon>
+            </properties>
+        </profile>
+        <profile>
+            <id>native-macos</id>
+            <activation>
+                <os>
+                    <family>Mac</family>
+                </os>
+            </activation>
+            <properties>
+                <native.icon>${project.basedir}/package/macosx/mybatis-generator-gui.icns</native.icon>
+            </properties>
+        </profile>
+    </profiles>
+
     <build>
         <plugins>
             <plugin>
@@ -115,10 +141,7 @@
                 <version>8.8.3</version>
                 <configuration>
                     <bundleArguments>
-                        <!-- windows打包开启-->
-                        <icon>${project.basedir}/package/windows/mybatis-generator-gui.ico</icon>
-                        <!-- mac打包开启-->
-                        <icon>${project.basedir}/package/macosx/mybatis-generator-gui.icns</icon>
+                        <icon>${native.icon}</icon>
                     </bundleArguments>
                     <mainClass>com.zzg.mybatis.generator.MainUI</mainClass>
                     <vendor>Owen Zou</vendor>
