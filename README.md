@@ -33,6 +33,7 @@
 - 新增GitHub Actions工作流，并行构建macOS ARM64、Windows x64和Linux x64原生安装包。
 - Pull Request、`master`分支推送、`v*`版本标签和手动运行均会触发构建。
 - 构建结果分别以DMG、EXE/MSI、DEB/RPM形式上传为Workflow Artifacts。
+- 推送与`pom.xml`版本一致的`v*`标签时，会汇总安装包、生成SHA-256校验文件并自动发布GitHub Release。
 - macOS构建会重新进行ad-hoc签名并校验DMG，避免旧版JavaFX Packager生成残缺签名。
 - Maven会根据构建系统自动选择ICNS、ICO或PNG图标。
 
