@@ -12,14 +12,17 @@ import org.mybatis.generator.api.dom.xml.Attribute;
 import org.mybatis.generator.api.dom.xml.Document;
 import org.mybatis.generator.api.dom.xml.TextElement;
 import org.mybatis.generator.api.dom.xml.XmlElement;
+import org.mybatis.generator.codegen.mybatis3.ListUtilities;
+import org.mybatis.generator.codegen.mybatis3.MyBatis3FormattingUtilities;
+import org.mybatis.generator.config.GeneratedKey;
 
 import java.util.List;
 
 /**
- * 批量插入和批量更新插件 (MySQL CASE WHEN 版本)
- * * 特性：
+ * 批量插入和批量更新插件 (MySQL CASE WHEN 版本)。
+ * 特性：
  * 1. batchInsert: 高性能全量插入 (insert values (),()...)
- * 2. batchUpdate: Selective模式，使用 CASE WHEN 语法，不需要 allowMultiQueries=true
+ * 2. batchUpdate: Selective 模式，使用 CASE WHEN 语法，不需要 allowMultiQueries=true
  */
 public class BatchPlugin extends PluginAdapter {
 
@@ -29,27 +32,30 @@ public class BatchPlugin extends PluginAdapter {
     }
 
     @Override
-    public boolean clientGenerated(Interface interfaze, TopLevelClass topLevelClass, IntrospectedTable introspectedTable) {
-        // 1. 生成 batchInsert 接口
+    public boolean clientGenerated(Interface interfaze, TopLevelClass topLevelClass,
+                                   IntrospectedTable introspectedTable) {
+        FullyQualifiedJavaType recordType = introspectedTable.getRules().calculateAllFieldsClass();
+        FullyQualifiedJavaType parameterType = new FullyQualifiedJavaType("java.util.List");
+        parameterType.addTypeArgument(recordType);
+
         Method batchInsert = new Method("batchInsert");
         batchInsert.setReturnType(FullyQualifiedJavaType.getIntInstance());
-        FullyQualifiedJavaType parameterType = new FullyQualifiedJavaType("java.util.List");
-        parameterType.addTypeArgument(new FullyQualifiedJavaType(introspectedTable.getBaseRecordType()));
         batchInsert.addParameter(new Parameter(parameterType, "list", "@Param(\"list\")"));
         batchInsert.addJavaDocLine("/**");
         batchInsert.addJavaDocLine(" * 批量插入 (全量模式)");
+        batchInsert.addJavaDocLine(" * list 为 null 或空集合时返回 0");
         batchInsert.addJavaDocLine(" * @param list 实体列表");
         batchInsert.addJavaDocLine(" */");
         interfaze.addMethod(batchInsert);
 
-        // 2. 生成 batchUpdate 接口 (仅当有主键时)
-        if (introspectedTable.hasPrimaryKeyColumns()) {
+        if (canGenerateBatchUpdate(introspectedTable)) {
             Method batchUpdate = new Method("batchUpdate");
             batchUpdate.setReturnType(FullyQualifiedJavaType.getIntInstance());
             batchUpdate.addParameter(new Parameter(parameterType, "list", "@Param(\"list\")"));
             batchUpdate.addJavaDocLine("/**");
             batchUpdate.addJavaDocLine(" * 批量更新 (Selective 模式)");
             batchUpdate.addJavaDocLine(" * 使用 CASE WHEN 语法，null 值不更新，不需开启 allowMultiQueries");
+            batchUpdate.addJavaDocLine(" * list 为空或整批没有可更新字段时返回 0");
             batchUpdate.addJavaDocLine(" * @param list 实体列表");
             batchUpdate.addJavaDocLine(" */");
             interfaze.addMethod(batchUpdate);
@@ -57,195 +63,257 @@ public class BatchPlugin extends PluginAdapter {
 
         interfaze.addImportedType(new FullyQualifiedJavaType("org.apache.ibatis.annotations.Param"));
         interfaze.addImportedType(new FullyQualifiedJavaType("java.util.List"));
-
+        interfaze.addImportedType(recordType);
         return true;
     }
 
     @Override
     public boolean sqlMapDocumentGenerated(Document document, IntrospectedTable introspectedTable) {
-        // 生成 XML
         addBatchInsertXml(document, introspectedTable);
-        if (introspectedTable.hasPrimaryKeyColumns()) {
+        if (canGenerateBatchUpdate(introspectedTable)) {
             addBatchUpdateXml(document, introspectedTable);
         }
         return true;
     }
 
-    // --- 批量插入 (保持原样，最高效) ---
     private void addBatchInsertXml(Document document, IntrospectedTable introspectedTable) {
-        List<IntrospectedColumn> columns = introspectedTable.getAllColumns();
+        List<IntrospectedColumn> columns = ListUtilities.removeIdentityAndGeneratedAlwaysColumns(
+                introspectedTable.getAllColumns());
         String tableName = introspectedTable.getFullyQualifiedTableNameAtRuntime();
 
         XmlElement insertElement = new XmlElement("insert");
         insertElement.addAttribute(new Attribute("id", "batchInsert"));
         insertElement.addAttribute(new Attribute("parameterType", "java.util.List"));
 
-        if (introspectedTable.getGeneratedKey() != null) {
+        GeneratedKey generatedKey = introspectedTable.getGeneratedKey();
+        if (generatedKey != null && generatedKey.isJdbcStandard()) {
             insertElement.addAttribute(new Attribute("useGeneratedKeys", "true"));
-            String keyColumn = introspectedTable.getGeneratedKey().getColumn();
-            for (IntrospectedColumn col : columns) {
-                if (col.getActualColumnName().equals(keyColumn)) {
-                    insertElement.addAttribute(new Attribute("keyProperty", col.getJavaProperty()));
+            String keyColumn = generatedKey.getColumn();
+            for (IntrospectedColumn column : introspectedTable.getAllColumns()) {
+                if (column.getActualColumnName().equals(keyColumn)) {
+                    insertElement.addAttribute(new Attribute("keyProperty", column.getJavaProperty()));
+                    insertElement.addAttribute(new Attribute("keyColumn", column.getActualColumnName()));
                     break;
                 }
             }
         }
 
-        StringBuilder colsBuilder = new StringBuilder("insert into " + tableName + " (");
-        StringBuilder valsBuilder = new StringBuilder("(");
-
-        int index = 0;
-        for (IntrospectedColumn column : columns) {
-            if (column.isIdentity()) {
-                continue;
+        StringBuilder columnsClause = new StringBuilder("insert into ").append(tableName).append(" (");
+        StringBuilder valuesClause = new StringBuilder("(");
+        for (int i = 0; i < columns.size(); i++) {
+            IntrospectedColumn column = columns.get(i);
+            if (i > 0) {
+                columnsClause.append(", ");
+                valuesClause.append(", ");
             }
-            if (index > 0) {
-                colsBuilder.append(", ");
-                valsBuilder.append(", ");
-            }
-            colsBuilder.append(getMyBatis3QuoteString(column.getActualColumnName()));
-            valsBuilder.append("#{item.").append(column.getJavaProperty())
-                    .append(",jdbcType=").append(column.getJdbcTypeName()).append("}");
-            index++;
+            columnsClause.append(MyBatis3FormattingUtilities.getEscapedColumnName(column));
+            valuesClause.append(MyBatis3FormattingUtilities.getParameterClause(column, "item."));
         }
-        colsBuilder.append(") values ");
-        valsBuilder.append(")");
+        columnsClause.append(") values ");
+        valuesClause.append(")");
 
-        insertElement.addElement(new TextElement(colsBuilder.toString()));
+        XmlElement chooseElement = new XmlElement("choose");
+        XmlElement whenElement = new XmlElement("when");
+        whenElement.addAttribute(new Attribute("test", "list != null and list.size() > 0"));
+        whenElement.addElement(new TextElement(columnsClause.toString()));
 
         XmlElement foreachElement = new XmlElement("foreach");
         foreachElement.addAttribute(new Attribute("collection", "list"));
         foreachElement.addAttribute(new Attribute("item", "item"));
         foreachElement.addAttribute(new Attribute("separator", ","));
-        foreachElement.addElement(new TextElement(valsBuilder.toString()));
-        insertElement.addElement(foreachElement);
+        foreachElement.addElement(new TextElement(valuesClause.toString()));
+        whenElement.addElement(foreachElement);
+        chooseElement.addElement(whenElement);
 
+        XmlElement otherwiseElement = new XmlElement("otherwise");
+        otherwiseElement.addElement(new TextElement(buildEmptyInsertSql(tableName, columns)));
+        chooseElement.addElement(otherwiseElement);
+        insertElement.addElement(chooseElement);
         document.getRootElement().addElement(insertElement);
     }
 
-    // --- 批量更新 (CASE WHEN 策略) ---
     private void addBatchUpdateXml(Document document, IntrospectedTable introspectedTable) {
         XmlElement updateElement = new XmlElement("update");
         updateElement.addAttribute(new Attribute("id", "batchUpdate"));
         updateElement.addAttribute(new Attribute("parameterType", "java.util.List"));
 
         String tableName = introspectedTable.getFullyQualifiedTableNameAtRuntime();
-        updateElement.addElement(new TextElement("update " + tableName));
+        List<IntrospectedColumn> primaryKeys = introspectedTable.getPrimaryKeyColumns();
+        List<IntrospectedColumn> updateColumns = getUpdateColumns(introspectedTable);
+
+        addHasUpdatesBinding(updateElement, primaryKeys, updateColumns);
+
+        XmlElement chooseElement = new XmlElement("choose");
+        XmlElement whenElement = new XmlElement("when");
+        whenElement.addAttribute(new Attribute("test", "_hasBatchUpdates"));
+        whenElement.addElement(new TextElement("update " + tableName));
 
         XmlElement trimSetElement = new XmlElement("trim");
         trimSetElement.addAttribute(new Attribute("prefix", "set"));
         trimSetElement.addAttribute(new Attribute("suffixOverrides", ","));
 
-        List<IntrospectedColumn> primaryKeys = introspectedTable.getPrimaryKeyColumns();
-        List<IntrospectedColumn> allColumns = introspectedTable.getAllColumns();
+        for (IntrospectedColumn column : updateColumns) {
+            String columnName = MyBatis3FormattingUtilities.getEscapedColumnName(column);
+            XmlElement columnTrim = new XmlElement("trim");
+            columnTrim.addAttribute(new Attribute("prefix", columnName + " = case"));
+            columnTrim.addAttribute(new Attribute("suffix", "else " + columnName + " end,"));
 
-        // 1. 遍历所有非主键列，为每一列生成 CASE WHEN
-        for (IntrospectedColumn column : allColumns) {
-            if (primaryKeys.contains(column)) {
-                continue;
-            }
-
-            String columnName = getMyBatis3QuoteString(column.getActualColumnName());
-
-            // <trim prefix="col = case" suffix="end,">
-            XmlElement colTrim = new XmlElement("trim");
-            colTrim.addAttribute(new Attribute("prefix", columnName + " = case"));
-            colTrim.addAttribute(new Attribute("suffix", "end,"));
-
-            // <foreach collection="list" item="item">
             XmlElement foreach = new XmlElement("foreach");
             foreach.addAttribute(new Attribute("collection", "list"));
             foreach.addAttribute(new Attribute("item", "item"));
-            foreach.addAttribute(new Attribute("index", "index"));
 
-            // <if test="item.field != null">
             XmlElement ifNotNull = new XmlElement("if");
-            ifNotNull.addAttribute(new Attribute("test", "item." + column.getJavaProperty() + " != null"));
+            ifNotNull.addAttribute(new Attribute("test",
+                    buildPrimaryKeyNotNullTest(primaryKeys) + " and item."
+                            + column.getJavaProperty() + " != null"));
 
-            // when id = #{item.id} then #{item.field}
-            StringBuilder whenClause = new StringBuilder();
-            whenClause.append("when ");
-
-            // 构建复合主键匹配 logic: when pk1=val1 and pk2=val2 ...
+            StringBuilder whenClause = new StringBuilder("when ");
             for (int i = 0; i < primaryKeys.size(); i++) {
-                IntrospectedColumn pk = primaryKeys.get(i);
+                IntrospectedColumn primaryKey = primaryKeys.get(i);
                 if (i > 0) {
                     whenClause.append(" and ");
                 }
-                whenClause.append(getMyBatis3QuoteString(pk.getActualColumnName()));
-                whenClause.append(" = #{item.");
-                whenClause.append(pk.getJavaProperty()).append("}");
+                whenClause.append(MyBatis3FormattingUtilities.getEscapedColumnName(primaryKey));
+                whenClause.append(" = ");
+                whenClause.append(MyBatis3FormattingUtilities.getParameterClause(primaryKey, "item."));
             }
-
-            whenClause.append(" then #{item.").append(column.getJavaProperty());
-            whenClause.append(",jdbcType=").append(column.getJdbcTypeName()).append("}");
+            whenClause.append(" then ");
+            whenClause.append(MyBatis3FormattingUtilities.getParameterClause(column, "item."));
 
             ifNotNull.addElement(new TextElement(whenClause.toString()));
             foreach.addElement(ifNotNull);
-            colTrim.addElement(foreach);
-
-            // 这里的 else 保证了 selective：如果上面没有命中(即值为null)，则赋值为原列名(保持不变)
-            colTrim.addElement(new TextElement("else " + columnName));
-
-            trimSetElement.addElement(colTrim);
+            columnTrim.addElement(foreach);
+            trimSetElement.addElement(columnTrim);
         }
+        whenElement.addElement(trimSetElement);
 
-        updateElement.addElement(trimSetElement);
-
-        // 2. 构建 Where ID IN (...)
-        StringBuilder whereClause = new StringBuilder("where ");
-
-        // 处理单主键和复合主键的 WHERE IN 写法
         if (primaryKeys.size() == 1) {
-            IntrospectedColumn pk = primaryKeys.get(0);
-            whereClause.append(getMyBatis3QuoteString(pk.getActualColumnName()));
-            whereClause.append(" in ");
-            updateElement.addElement(new TextElement(whereClause.toString()));
+            IntrospectedColumn primaryKey = primaryKeys.get(0);
+            whenElement.addElement(new TextElement("where "
+                    + MyBatis3FormattingUtilities.getEscapedColumnName(primaryKey) + " in "));
 
-            XmlElement whereForeach = new XmlElement("foreach");
-            whereForeach.addAttribute(new Attribute("collection", "list"));
-            whereForeach.addAttribute(new Attribute("item", "item"));
-            whereForeach.addAttribute(new Attribute("separator", ","));
-            whereForeach.addAttribute(new Attribute("open", "("));
-            whereForeach.addAttribute(new Attribute("close", ")"));
-
-            whereForeach.addElement(new TextElement("#{item." + pk.getJavaProperty() + "}"));
-            updateElement.addElement(whereForeach);
+            XmlElement whereForeach = createWhereForeach();
+            XmlElement validItem = new XmlElement("if");
+            validItem.addAttribute(new Attribute("test", buildPrimaryKeyNotNullTest(primaryKeys)));
+            validItem.addElement(new TextElement(
+                    MyBatis3FormattingUtilities.getParameterClause(primaryKey, "item.")));
+            whereForeach.addElement(validItem);
+            whenElement.addElement(whereForeach);
         } else {
-            // 复合主键 WHERE (pk1, pk2) IN ((v1, v2), (v3, v4))
-            whereClause.append("(");
+            StringBuilder whereClause = new StringBuilder("where (");
             for (int i = 0; i < primaryKeys.size(); i++) {
                 if (i > 0) {
                     whereClause.append(",");
                 }
-                whereClause.append(getMyBatis3QuoteString(primaryKeys.get(i).getActualColumnName()));
+                whereClause.append(MyBatis3FormattingUtilities.getEscapedColumnName(primaryKeys.get(i)));
             }
             whereClause.append(") in ");
-            updateElement.addElement(new TextElement(whereClause.toString()));
+            whenElement.addElement(new TextElement(whereClause.toString()));
 
-            XmlElement whereForeach = new XmlElement("foreach");
-            whereForeach.addAttribute(new Attribute("collection", "list"));
-            whereForeach.addAttribute(new Attribute("item", "item"));
-            whereForeach.addAttribute(new Attribute("separator", ","));
-            whereForeach.addAttribute(new Attribute("open", "("));
-            whereForeach.addAttribute(new Attribute("close", ")"));
-
-            StringBuilder pkVals = new StringBuilder("(");
+            StringBuilder primaryKeyValues = new StringBuilder("(");
             for (int i = 0; i < primaryKeys.size(); i++) {
                 if (i > 0) {
-                    pkVals.append(",");
+                    primaryKeyValues.append(",");
                 }
-                pkVals.append("#{item.").append(primaryKeys.get(i).getJavaProperty()).append("}");
+                primaryKeyValues.append(
+                        MyBatis3FormattingUtilities.getParameterClause(primaryKeys.get(i), "item."));
             }
-            pkVals.append(")");
-            whereForeach.addElement(new TextElement(pkVals.toString()));
-            updateElement.addElement(whereForeach);
+            primaryKeyValues.append(")");
+
+            XmlElement whereForeach = createWhereForeach();
+            XmlElement validItem = new XmlElement("if");
+            validItem.addAttribute(new Attribute("test", buildPrimaryKeyNotNullTest(primaryKeys)));
+            validItem.addElement(new TextElement(primaryKeyValues.toString()));
+            whereForeach.addElement(validItem);
+            whenElement.addElement(whereForeach);
         }
 
+        chooseElement.addElement(whenElement);
+
+        IntrospectedColumn firstPrimaryKey = primaryKeys.get(0);
+        String primaryKeyName = MyBatis3FormattingUtilities.getEscapedColumnName(firstPrimaryKey);
+        XmlElement otherwiseElement = new XmlElement("otherwise");
+        otherwiseElement.addElement(new TextElement("update " + tableName + " set "
+                + primaryKeyName + " = " + primaryKeyName + " where 1 = 0"));
+        chooseElement.addElement(otherwiseElement);
+        updateElement.addElement(chooseElement);
         document.getRootElement().addElement(updateElement);
     }
 
-    private String getMyBatis3QuoteString(String column) {
-        return "`" + column + "`";
+    private boolean canGenerateBatchUpdate(IntrospectedTable introspectedTable) {
+        return introspectedTable.hasPrimaryKeyColumns() && !getUpdateColumns(introspectedTable).isEmpty();
+    }
+
+    private List<IntrospectedColumn> getUpdateColumns(IntrospectedTable introspectedTable) {
+        return ListUtilities.removeGeneratedAlwaysColumns(introspectedTable.getNonPrimaryKeyColumns());
+    }
+
+    private void addHasUpdatesBinding(XmlElement updateElement, List<IntrospectedColumn> primaryKeys,
+                                      List<IntrospectedColumn> updateColumns) {
+        XmlElement initialBind = new XmlElement("bind");
+        initialBind.addAttribute(new Attribute("name", "_hasBatchUpdates"));
+        initialBind.addAttribute(new Attribute("value", "false"));
+        updateElement.addElement(initialBind);
+
+        XmlElement ifListExists = new XmlElement("if");
+        ifListExists.addAttribute(new Attribute("test", "list != null"));
+        XmlElement foreach = new XmlElement("foreach");
+        foreach.addAttribute(new Attribute("collection", "list"));
+        foreach.addAttribute(new Attribute("item", "item"));
+
+        StringBuilder test = new StringBuilder(buildPrimaryKeyNotNullTest(primaryKeys)).append(" and (");
+        for (int i = 0; i < updateColumns.size(); i++) {
+            if (i > 0) {
+                test.append(" or ");
+            }
+            test.append("item.").append(updateColumns.get(i).getJavaProperty()).append(" != null");
+        }
+        test.append(")");
+
+        XmlElement ifHasUpdates = new XmlElement("if");
+        ifHasUpdates.addAttribute(new Attribute("test", test.toString()));
+        XmlElement markUpdates = new XmlElement("bind");
+        markUpdates.addAttribute(new Attribute("name", "_hasBatchUpdates"));
+        markUpdates.addAttribute(new Attribute("value", "true"));
+        ifHasUpdates.addElement(markUpdates);
+        foreach.addElement(ifHasUpdates);
+        ifListExists.addElement(foreach);
+        updateElement.addElement(ifListExists);
+    }
+
+    private XmlElement createWhereForeach() {
+        XmlElement whereForeach = new XmlElement("foreach");
+        whereForeach.addAttribute(new Attribute("collection", "list"));
+        whereForeach.addAttribute(new Attribute("item", "item"));
+        whereForeach.addAttribute(new Attribute("separator", ","));
+        whereForeach.addAttribute(new Attribute("open", "("));
+        whereForeach.addAttribute(new Attribute("close", ")"));
+        return whereForeach;
+    }
+
+    private String buildPrimaryKeyNotNullTest(List<IntrospectedColumn> primaryKeys) {
+        StringBuilder test = new StringBuilder("item != null");
+        for (IntrospectedColumn primaryKey : primaryKeys) {
+            test.append(" and item.").append(primaryKey.getJavaProperty()).append(" != null");
+        }
+        return test.toString();
+    }
+
+    private String buildEmptyInsertSql(String tableName, List<IntrospectedColumn> columns) {
+        if (columns.isEmpty()) {
+            return "insert into " + tableName + " select * from " + tableName + " where 1 = 0";
+        }
+
+        StringBuilder sql = new StringBuilder("insert into ").append(tableName).append(" (");
+        StringBuilder values = new StringBuilder();
+        for (int i = 0; i < columns.size(); i++) {
+            if (i > 0) {
+                sql.append(", ");
+                values.append(", ");
+            }
+            sql.append(MyBatis3FormattingUtilities.getEscapedColumnName(columns.get(i)));
+            values.append("null");
+        }
+        return sql.append(") select ").append(values).append(" where 1 = 0").toString();
     }
 }

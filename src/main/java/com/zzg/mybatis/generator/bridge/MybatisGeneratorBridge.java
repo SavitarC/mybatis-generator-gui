@@ -62,6 +62,9 @@ public class MybatisGeneratorBridge {
         context.addProperty("javaFileEncoding", "UTF-8");
         
 		String dbType = selectedDatabaseConfig.getDbType();
+		if (generatorConfig.isUseBatchInsert() && !isMySQL(dbType)) {
+			throw new IllegalArgumentException("批量插入/更新目前仅支持 MySQL 和 MySQL 8");
+		}
 		String connectorLibPath = ConfigHelper.findConnectorLibPath(dbType);
 	    _LOG.info("connectorLibPath: {}", connectorLibPath);
 	    configuration.addClasspathEntry(connectorLibPath);
@@ -305,4 +308,8 @@ public class MybatisGeneratorBridge {
     public void setColumnOverrides(List<ColumnOverride> columnOverrides) {
         this.columnOverrides = columnOverrides;
     }
+
+	private boolean isMySQL(String dbType) {
+		return DbType.MySQL.name().equals(dbType) || DbType.MySQL_8.name().equals(dbType);
+	}
 }
