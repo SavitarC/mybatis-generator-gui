@@ -14,6 +14,8 @@ import java.io.InputStream;
 import java.net.URL;
 import java.net.URLDecoder;
 import java.nio.charset.Charset;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
@@ -28,18 +30,38 @@ import java.util.List;
 public class ConfigHelper {
 
 	private static final Logger _LOG = LoggerFactory.getLogger(ConfigHelper.class);
-	private static final String BASE_DIR = "config";
-	private static final String CONFIG_FILE = "/sqlite3.db";
+	private static final String CONFIG_DIRECTORY_PROPERTY = "mybatis.generator.configDirectory";
+	private static final String DEFAULT_CONFIG_DIRECTORY = ".mybatis-generator-gui";
+	private static final String CONFIG_FILE = "sqlite3.db";
 
 	public static void createEmptyFiles() throws Exception {
-		File file = new File(BASE_DIR);
-		if (!file.exists()) {
-			file.mkdir();
+		File configDirectory = getConfigDirectory();
+		if (!configDirectory.exists() && !configDirectory.mkdirs() && !configDirectory.isDirectory()) {
+			throw new IOException("无法创建配置目录: " + configDirectory.getAbsolutePath());
 		}
-		File uiConfigFile = new File(BASE_DIR + CONFIG_FILE);
+
+		File uiConfigFile = getConfigFile();
 		if (!uiConfigFile.exists()) {
-			createEmptyXMLFile(uiConfigFile);
+			File legacyConfigFile = new File("config", CONFIG_FILE).getAbsoluteFile();
+			if (legacyConfigFile.isFile()
+					&& !legacyConfigFile.getCanonicalFile().equals(uiConfigFile.getCanonicalFile())) {
+				Files.copy(legacyConfigFile.toPath(), uiConfigFile.toPath(), StandardCopyOption.COPY_ATTRIBUTES);
+			} else {
+				createEmptyXMLFile(uiConfigFile);
+			}
 		}
+	}
+
+	static File getConfigDirectory() {
+		String configuredDirectory = System.getProperty(CONFIG_DIRECTORY_PROPERTY);
+		if (configuredDirectory != null && !configuredDirectory.trim().isEmpty()) {
+			return new File(configuredDirectory).getAbsoluteFile();
+		}
+		return new File(System.getProperty("user.home"), DEFAULT_CONFIG_DIRECTORY).getAbsoluteFile();
+	}
+
+	static File getConfigFile() {
+		return new File(getConfigDirectory(), CONFIG_FILE);
 	}
 
 	static void createEmptyXMLFile(File uiConfigFile) throws IOException {
@@ -47,6 +69,9 @@ public class ConfigHelper {
 		FileOutputStream fos = null;
 		try {
 			fis = Thread.currentThread().getContextClassLoader().getResourceAsStream("sqlite3.db");
+			if (fis == null) {
+				throw new IOException("找不到内置配置数据库 sqlite3.db");
+			}
 			fos = new FileOutputStream(uiConfigFile);
 			byte[] buffer = new byte[1024];
 			int byteread = 0;

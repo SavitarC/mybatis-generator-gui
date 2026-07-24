@@ -1,0 +1,94 @@
+name: Native Packages
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-packages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS ARM64
+            runner: macos-15
+            artifact_name: mybatis-generator-gui-macos-arm64
+            artifact_paths: target/jfx/native/*-macos-arm64.dmg
+          - name: Windows x64
+            runner: windows-2022
+            artifact_name: mybatis-generator-gui-windows-x64
+            artifact_paths: |
+              target/jfx/native/*.exe
+              target/jfx/native/*.msi
+          - name: Linux x64
+            runner: ubuntu-22.04
+            artifact_name: mybatis-generator-gui-linux-x64
+            artifact_paths: |
+              target/jfx/native/*.deb
+              target/jfx/native/*.rpm
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 8 with JavaFX
+        uses: actions/setup-java@v5
+        with:
+          distribution: zulu
+          java-version: "8"
+          java-package: jdk+fx
+          cache: maven
+
+      - name: Build native installers
+        run: mvn --batch-mode --no-transfer-progress clean jfx:native
+
+      - name: Re-sign macOS app and rebuild DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          app_path="$(find target/jfx/native -maxdepth 1 -type d -name '*.app' -print -quit)"
+          test -n "$app_path"
+
+          chmod -R u+w "$app_path"
+          codesign --force --deep --sign - --timestamp=none "$app_path"
+          codesign --verify --deep --strict --verbose=2 "$app_path"
+
+          app_name="$(basename "$app_path" .app)"
+          staging_dir="$(mktemp -d "$RUNNER_TEMP/mybatis-generator-dmg.XXXXXX")"
+          trap 'rm -rf "$staging_dir"' EXIT
+
+          ditto "$app_path" "$staging_dir/$app_name.app"
+          ln -s /Applications "$staging_dir/Applications"
+
+          dmg_path="target/jfx/native/$app_name-macos-arm64.dmg"
+          hdiutil create -volname "$app_name" -srcfolder "$staging_dir" -ov -format UDZO "$dmg_path"
+          codesign --force --sign - --timestamp=none "$dmg_path"
+          codesign --verify --verbose=2 "$dmg_path"
+          hdiutil verify "$dmg_path"
+
+      - name: Upload native installers
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_paths }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
